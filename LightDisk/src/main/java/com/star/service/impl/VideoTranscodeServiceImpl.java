@@ -16,6 +16,7 @@ import com.star.model.entity.VideoTranscodeTask;
 import com.star.service.IVideoTranscodeService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.amqp.rabbit.connection.CorrelationData;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
@@ -36,6 +37,7 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
 import java.util.regex.Matcher;
@@ -163,8 +165,18 @@ public class VideoTranscodeServiceImpl implements IVideoTranscodeService {
         try {
             Map<String, Object> payload = new LinkedHashMap<String, Object>();
             payload.put("taskId", taskId);
-            rabbitTemplate.convertAndSend(RabbitMQConfig.EXCHANGE_NAME, "video.transcode", payload);
-            log.info("【转码】任务已投递 RabbitMQ: taskId={}", taskId);
+            // 每条消息一个 ID：既是幂等去重表的主键，也让 confirm 回调能定位到具体消息。
+            // 注意必须"每投递一次生成一个新的"——手动 retry 要能真正再跑一次，
+            // 只有 Broker 把同一条消息重复投递时 messageId 才相同（那才是要拦截的重复消费）。
+            final String messageId = "transcode-" + taskId + "-" + UUID.randomUUID();
+            rabbitTemplate.convertAndSend(
+                    RabbitMQConfig.EXCHANGE_NAME, "video.transcode", payload,
+                    message -> {
+                        message.getMessageProperties().setMessageId(messageId);
+                        return message;
+                    },
+                    new CorrelationData(messageId));
+            log.info("【转码】任务已投递 RabbitMQ: taskId={}, messageId={}", taskId, messageId);
         } catch (Exception e) {
             log.warn("【转码】投递 MQ 失败，改为本地异步执行: taskId={}, err={}", taskId, e.getMessage());
             new Thread(() -> execute(taskId), "transcode-fallback-" + taskId).start();

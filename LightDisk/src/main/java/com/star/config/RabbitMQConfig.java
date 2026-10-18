@@ -1,5 +1,8 @@
 package com.star.config;
 
+import com.star.monitor.MqReliabilityMetrics;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.amqp.core.*;
 import org.springframework.amqp.rabbit.connection.ConnectionFactory;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
@@ -11,24 +14,48 @@ import org.springframework.context.annotation.Configuration;
 /**
  * RabbitMQ 配置
  *
- * Exchange: lightdisk.direct (Direct Exchange)
+ * <p>Exchange: lightdisk.direct (Direct Exchange)</p>
  *
- * 路由规则:
- *   share.visited  → 分享被访问通知
- *   email.send     → 异步邮件发送
- *   file.uploaded  → 文件上传后处理（预留）
- *   operation.log  → 操作日志异步写入（预留）
+ * <p>路由规则:
+ * <ul>
+ *   <li>share.visited  → 分享被访问通知</li>
+ *   <li>email.send     → 异步邮件发送</li>
+ *   <li>file.uploaded  → 文件上传后处理（预留）</li>
+ *   <li>operation.log  → 操作日志异步写入（预留）</li>
+ * </ul>
+ *
+ * <p><b>可靠性三块拼图（消息从生产者 → Broker → 消费者的完整闭环）：</b>
+ * <ol>
+ *   <li><b>生产者端</b>：publisher confirm（异步回调）+ mandatory/returns（路由失败可感知）。
+ *       默认 convertAndSend 是 fire-and-forget，Broker 收到后并非立刻 fsync，中间有几百毫秒
+ *       窗口，此刻断电消息永久丢失而生产者毫不知情 —— 这段只有 confirm 能补。</li>
+ *   <li><b>Broker 端</b>：交换机/队列/消息全持久化 + 手动 ack。</li>
+ *   <li><b>消费端</b>：有界重试（读 x-death 计数），超限转 DLQ。
+ *       ⚠️ 注意：只有 <code>basicNack(requeue=false)</code> 才会触发死信，
+ *       <code>basicAck</code> 会让消息直接消失且不进 DLQ。</li>
+ * </ol>
  */
+@Slf4j
 @Configuration
+@RequiredArgsConstructor
 public class RabbitMQConfig {
 
     // ==================== Exchange ====================
 
     public static final String EXCHANGE_NAME = "lightdisk.direct";
 
+    /** 死信交换机：业务队列被拒绝的消息统一转投到这里 */
+    public static final String DLX_EXCHANGE = "lightdisk.dlx";
+
     @Bean
     public DirectExchange directExchange() {
         return new DirectExchange(EXCHANGE_NAME, true, false);
+    }
+
+    /** 死信交换机（topic，便于按业务细分 routing key） */
+    @Bean
+    public TopicExchange dlxExchange() {
+        return new TopicExchange(DLX_EXCHANGE, true, false);
     }
 
     // ==================== Queue 定义 ====================
@@ -48,31 +75,63 @@ public class RabbitMQConfig {
     /** 视频转码队列 */
     public static final String QUEUE_VIDEO_TRANSCODE = "lightdisk.video.transcode";
 
+    /** 死信队列：失败消息的收容所，避免"消息蒸发" */
+    public static final String QUEUE_DLQ = "lightdisk.dlq";
+
+    /** 死信统一路由键 */
+    public static final String ROUTING_DLQ = "dl.#";
+
+    /**
+     * 有界重试上限：x-death 计数达到该值后不再 requeue，直接拒绝让其进入 DLQ。
+     * 临时故障可以重试，永久故障不能无限循环。
+     */
+    public static final int MAX_RETRY = 3;
+
     // ==================== Queue Bean ====================
+
+    /**
+     * 业务队列模板：持久化 + 挂死信交换机。
+     *
+     * <p>⚠️ 部署注意：RabbitMQ 不允许用不同参数重复声明已存在的队列，否则启动报
+     * PRECONDITION_FAILED。首次升级需先在管理后台删除旧的业务队列（消息会丢，
+     * 选业务低峰操作），或改为新建带版本号的队列名。</p>
+     */
+    private static Queue businessQueue(String name) {
+        return QueueBuilder.durable(name)
+                .deadLetterExchange(DLX_EXCHANGE)
+                .deadLetterRoutingKey("dl.all")
+                .build();
+    }
 
     @Bean
     public Queue shareVisitedQueue() {
-        return new Queue(QUEUE_SHARE_VISITED, true, false, false);
+        return businessQueue(QUEUE_SHARE_VISITED);
     }
 
     @Bean
     public Queue emailSendQueue() {
-        return new Queue(QUEUE_EMAIL_SEND, true, false, false);
+        return businessQueue(QUEUE_EMAIL_SEND);
     }
 
     @Bean
     public Queue fileUploadedQueue() {
-        return new Queue(FILE_UPLOADED, true, false, false);
+        return businessQueue(FILE_UPLOADED);
     }
 
     @Bean
     public Queue operationLogQueue() {
-        return new Queue(OPERATION_LOG, true, false, false);
+        return businessQueue(OPERATION_LOG);
     }
 
     @Bean
     public Queue videoTranscodeQueue() {
-        return new Queue(QUEUE_VIDEO_TRANSCODE, true, false, false);
+        return businessQueue(QUEUE_VIDEO_TRANSCODE);
+    }
+
+    /** 死信队列本身不再挂 DLX，避免死循环 */
+    @Bean
+    public Queue deadLetterQueue() {
+        return QueueBuilder.durable(QUEUE_DLQ).build();
     }
 
     // ==================== Binding ====================
@@ -102,6 +161,12 @@ public class RabbitMQConfig {
         return BindingBuilder.bind(videoTranscodeQueue).to(exchange).with("video.transcode");
     }
 
+    /** 死信交换机 → 死信队列（topic 通配，业务队列统一发 dl.all） */
+    @Bean
+    public Binding bindDeadLetter(TopicExchange dlxExchange, Queue deadLetterQueue) {
+        return BindingBuilder.bind(deadLetterQueue).to(dlxExchange).with(ROUTING_DLQ);
+    }
+
     // ==================== 消息转换器（JSON） ====================
 
     @Bean
@@ -109,10 +174,37 @@ public class RabbitMQConfig {
         return new Jackson2JsonMessageConverter();
     }
 
+    /**
+     * RabbitTemplate：挂生产者确认与路由失败回调。
+     *
+     * <p>⚠️ confirm 只能告诉你"失败了"，<b>不会替你重发</b>。真正的可靠投递要靠
+     *「本地消息表 + 定时重投」：发之前先落一条待发消息，confirm 成功后再标记已发送。</p>
+     */
     @Bean
-    public RabbitTemplate rabbitTemplate(ConnectionFactory connectionFactory, MessageConverter converter) {
+    public RabbitTemplate rabbitTemplate(ConnectionFactory connectionFactory,
+                                         MessageConverter converter,
+                                         MqReliabilityMetrics metrics) {
         RabbitTemplate template = new RabbitTemplate(connectionFactory);
         template.setMessageConverter(converter);
+        // 路由不到队列时回调 ReturnsCallback（否则消息被静默丢弃）
+        template.setMandatory(true);
+
+        template.setConfirmCallback((correlationData, ack, cause) -> {
+            String id = correlationData == null ? "<none>" : correlationData.getId();
+            if (ack) {
+                metrics.incrConfirmOk();
+            } else {
+                metrics.incrConfirmFail();
+                log.error("【MQ】消息未到达 Broker（未落盘，生产者却以为发出去了）: id={}, cause={}", id, cause);
+            }
+        });
+
+        template.setReturnsCallback(returned -> {
+            metrics.incrReturnFail();
+            log.error("【MQ】消息被 Broker 退回（路由失败，静默丢弃）: exchange={}, routingKey={}, replyText={}",
+                    returned.getExchange(), returned.getRoutingKey(), returned.getReplyText());
+        });
+
         return template;
     }
 }

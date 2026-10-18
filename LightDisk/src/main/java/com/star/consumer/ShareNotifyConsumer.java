@@ -3,6 +3,7 @@ package com.star.consumer;
 import com.star.config.RabbitMQConfig;
 import com.star.mapper.PersonalMessageMapper;
 import com.star.model.entity.PersonalMessage;
+import com.star.mq.MqRetrySupport;
 import com.star.service.NotificationService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -13,8 +14,8 @@ import org.springframework.stereotype.Component;
 
 import java.time.LocalDateTime;
 import com.rabbitmq.client.Channel;
-import java.time.LocalDateTime;
 import java.util.Map;
+import java.util.UUID;
 
 /**
  * 分享访问通知消费者
@@ -26,8 +27,11 @@ import java.util.Map;
 @RequiredArgsConstructor
 public class ShareNotifyConsumer {
 
+    private static final String ROUTING_KEY = "share.visited";
+
     private final PersonalMessageMapper personalMessageMapper;
     private final NotificationService notificationService;
+    private final MqRetrySupport retrySupport;
 
     @RabbitListener(queues = RabbitMQConfig.QUEUE_SHARE_VISITED)
     public void handleShareVisited(Map<String, Object> payload, Message message, Channel channel) throws Exception {
@@ -70,9 +74,18 @@ public class ShareNotifyConsumer {
             channel.basicAck(message.getMessageProperties().getDeliveryTag(), false);
 
         } catch (Exception e) {
-            log.error("【分享通知】处理失败，即将重试", e);
-            // 拒绝消息并重新入队（触发重试机制）
-            channel.basicNack(message.getMessageProperties().getDeliveryTag(), false, true);
+            // 有界重试：最多 RabbitMQConfig.MAX_RETRY 次，超限转死信队列（不再无限 requeue）
+            long tag = message.getMessageProperties().getDeliveryTag();
+            String rawId = message.getMessageProperties().getMessageId();
+            String messageId = (rawId == null || rawId.trim().isEmpty())
+                    ? "auto-" + UUID.randomUUID() : rawId;
+            int tried = retrySupport.retryCount(message, payload);
+            boolean handled = retrySupport.retryOrDeadLetter(ROUTING_KEY, payload, messageId, tried, e);
+            if (handled) {
+                channel.basicAck(tag, false);
+            } else {
+                channel.basicNack(tag, false, true);
+            }
         }
     }
 
