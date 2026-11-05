@@ -47,7 +47,9 @@ spring:
         acknowledge-mode: manual  # 手动确认，保证消息不丢失
         # ⚠️ 这里曾经配过 retry.enabled/max-attempts=3，已删除：消费方法是 manual ack
         # 且内部全 try-catch 吞掉异常，Spring AOP 的本地重试根本不会触发，配了只会误导后来者。
-        # 现在的重试由消费者代码读 x-death 计数自行控制（有界重试，超限转 DLQ）。
+        # 现在的重试由 MqRetrySupport 自行控制：自己在消息头维护 x-retry-count
+        # （不能用 Broker 的 x-death —— 它只在消息真正被 dead-lettered 时才写入，
+        #  nack(requeue=true) 重新入队不累加，读它永远是 0），超限显式转发到 DLX。
   servlet:
     multipart:
       max-file-size: 10GB

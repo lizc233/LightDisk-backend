@@ -30,9 +30,15 @@ import org.springframework.context.annotation.Configuration;
  *       默认 convertAndSend 是 fire-and-forget，Broker 收到后并非立刻 fsync，中间有几百毫秒
  *       窗口，此刻断电消息永久丢失而生产者毫不知情 —— 这段只有 confirm 能补。</li>
  *   <li><b>Broker 端</b>：交换机/队列/消息全持久化 + 手动 ack。</li>
- *   <li><b>消费端</b>：有界重试（读 x-death 计数），超限转 DLQ。
- *       ⚠️ 注意：只有 <code>basicNack(requeue=false)</code> 才会触发死信，
- *       <code>basicAck</code> 会让消息直接消失且不进 DLQ。</li>
+ *   <li><b>消费端</b>：有界重试（自己维护 <code>x-retry-count</code> 计数），超限转 DLQ。
+ *       ⚠️ 两点容易搞错：
+ *       <ul>
+ *         <li>计数不能用 Broker 的 <code>x-death</code>——它只在消息真正被 dead-lettered
+ *             时才写入，<code>nack(requeue=true)</code> 只是重新入队、不累加，读它永远是 0。</li>
+ *         <li><code>basicAck</code> 会让消息直接消失且<b>不会</b>进 DLQ，
+ *             只有 <code>basicNack(requeue=false)</code> 才触发死信。
+ *             所以超限后是显式把失败上下文转发到 DLX，再 ack 原消息。</li>
+ *       </ul></li>
  * </ol>
  */
 @Slf4j
@@ -82,8 +88,12 @@ public class RabbitMQConfig {
     public static final String ROUTING_DLQ = "dl.#";
 
     /**
-     * 有界重试上限：x-death 计数达到该值后不再 requeue，直接拒绝让其进入 DLQ。
+     * 有界重试上限：{@code x-retry-count} 达到该值后不再重投，显式转发到 DLX 进 DLQ。
+     * 即"1 次首次投递 + 最多 3 次重投 = 4 次执行机会"，之后进死信等人工处理。
      * 临时故障可以重试，永久故障不能无限循环。
+     *
+     * <p>注意：本项目<b>不再使用</b> basicNack(requeue=true) 循环重试——它没有次数概念，
+     * 数据库长时间不可用时消息会在「队列 → 消费者 → 队列」间无限弹射，形成重试风暴。</p>
      */
     public static final int MAX_RETRY = 3;
 
