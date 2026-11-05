@@ -271,7 +271,17 @@ public class ForumServiceImpl implements ForumService {
         Collections.reverse(toInsert);
         for (ForumPost p : toInsert) {
             ordered.add(0, p);
+            exists.add(p.getId());
         }
+
+        // 兜底：未进热榜、也没抢到插位名额的帖子（新帖超员 / 超过48小时）按时间倒序补在尾部。
+        // 没有这一步，插位名额只有 FRESH_MAX 个，多发的帖子在热榜重建前（最长5分钟）会凭空消失。
+        List<ForumPost> rest = postMapper.selectList(new LambdaQueryWrapper<ForumPost>()
+                .eq(ForumPost::getStatus, 1)
+                .notIn(!exists.isEmpty(), ForumPost::getId, exists)
+                .orderByDesc(ForumPost::getCreatedAt)
+                .last("limit 500"));
+        ordered.addAll(rest);
 
         int from = (pageNum - 1) * pageSize;
         List<ForumPost> slice = from >= ordered.size()
