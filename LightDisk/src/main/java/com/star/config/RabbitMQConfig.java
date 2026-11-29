@@ -72,8 +72,10 @@ public class RabbitMQConfig {
     /** 邮件发送队列 */
     public static final String QUEUE_EMAIL_SEND = "lightdisk.email.send";
 
-    /** 文件上传后处理队列（预留） */
+    /** 文件正文索引队列 */
     public static final String FILE_UPLOADED = "lightdisk.file.uploaded";
+
+    public static final String ROUTING_FILE_UPLOADED = "file.uploaded";
 
     /** 操作日志队列（预留） */
     public static final String OPERATION_LOG = "lightdisk.operation.log";
@@ -158,7 +160,7 @@ public class RabbitMQConfig {
 
     @Bean
     public Binding bindFileUploaded(DirectExchange exchange, Queue fileUploadedQueue) {
-        return BindingBuilder.bind(fileUploadedQueue).to(exchange).with("file.uploaded");
+        return BindingBuilder.bind(fileUploadedQueue).to(exchange).with(ROUTING_FILE_UPLOADED);
     }
 
     @Bean

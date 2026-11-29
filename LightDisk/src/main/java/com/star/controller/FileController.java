@@ -43,6 +43,7 @@ public class FileController {
     private final DocPreviewService docPreviewService;
     private final ThumbnailService thumbnailService;
     private final com.star.service.IVideoTranscodeService videoTranscodeService;
+    private final com.star.service.FileContentIndexPublisher fileContentIndexPublisher;
 
     /** 旧版 .doc 在线预览：后端 POI HWPF 解析后返回 HTML / 纯文本 */
     @GetMapping("/{fileId}/doc-preview")
@@ -218,6 +219,12 @@ public class FileController {
         // 因为涉及分页，建议返回 Mybatis-Plus 的 Page 对象或者自定义的分页 VO
         Page<FileListVO> pageData = fileService.getFileListAdvanced(queryDTO, userId);
         return Result.success(pageData);
+    }
+
+    /** 为当前用户已有的 TXT/DOC/DOCX 文件补建正文索引，重复执行安全。 */
+    @PostMapping("/content-index/backfill")
+    public Result<Integer> backfillContentIndex() {
+        return Result.success(fileContentIndexPublisher.scheduleUserFiles(BaseContext.getCurrentId()));
     }
 
     // ==================== 批量操作 ====================

@@ -18,4 +18,10 @@ public class FileListVO {
     private Integer isFavorite;
     /** 文件身上的标签：[{id,name,color}] */
     private List<Map<String, Object>> tags;
+    /** 搜索命中位置：name / content / both */
+    private String matchType;
+    /** 正文命中附近的纯文本摘要 */
+    private String contentSnippet;
+    /** 正文索引状态，当前搜索结果通常为 SUCCESS */
+    private String indexStatus;
 }

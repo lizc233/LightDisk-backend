@@ -13,6 +13,7 @@ import com.star.model.vo.FileListVO;
 import com.star.model.vo.FileVersionVO;
 import com.star.model.entity.File;
 import com.star.model.entity.FileContentVersion;
+import com.star.model.entity.FileContentIndex;
 import com.star.model.entity.FileTag;
 import com.star.model.entity.FileTagRelation;
 import com.star.model.entity.Folder;
@@ -22,6 +23,7 @@ import com.star.model.entity.VipConfig;
 import com.star.model.entity.SystemConfig;
 import com.star.exception.BusinessException;
 import com.star.mapper.FileContentVersionMapper;
+import com.star.mapper.FileContentIndexMapper;
 import com.star.mapper.FileMapper;
 import com.star.mapper.FolderMapper;
 import com.star.mapper.StorageFileMapper;
@@ -66,6 +68,7 @@ public class FileServiceImpl extends ServiceImpl<FileMapper, File> implements IF
     private final FileMapper fileMapper;
     private final StorageFileMapper storageFileMapper;
     private final FileContentVersionMapper fileContentVersionMapper;
+    private final FileContentIndexMapper fileContentIndexMapper;
     private final UserMapper userMapper;
     private final FolderMapper folderMapper;
     private final VipConfigMapper vipConfigMapper;
@@ -75,6 +78,7 @@ public class FileServiceImpl extends ServiceImpl<FileMapper, File> implements IF
     private final com.star.service.OperationLogService operationLogService; // 操作日志埋点
     private final com.star.mapper.FileTagMapper fileTagMapper;
     private final com.star.mapper.FileTagRelationMapper fileTagRelationMapper;
+    private final com.star.service.FileContentIndexPublisher fileContentIndexPublisher;
 
     @Value("${file.upload-dir:./uploads}")
     private String uploadDir;
@@ -165,6 +169,7 @@ public class FileServiceImpl extends ServiceImpl<FileMapper, File> implements IF
             log.info("文件上传成功: userId={}, fileName={}, isSec={}", userId, originalFilename, isSec);
             operationLogService.record(userId, user.getUsername(), "文件", "upload",
                     String.format("上传文件「%s」%s", originalFilename, isSec ? "（秒传）" : ""), userFile.getId());
+            fileContentIndexPublisher.schedule(storageId);
             return userFile.getId();
 
         } catch (IOException e) {
@@ -669,9 +674,29 @@ public class FileServiceImpl extends ServiceImpl<FileMapper, File> implements IF
             fileWrapper.eq(File::getUserId, userId)
                     .eq(File::getStatus, 1);
 
-            // 0. 关键词检索（AI 文件选择器 / 全局搜索用）：按文件名模糊匹配全盘文件
+            String keyword = StrUtil.isBlank(query.getKeyword()) ? null : query.getKeyword().trim();
+            String searchScope = normalizeSearchScope(query.getSearchScope());
+            final Set<Long> contentMatchedStorageIds;
+            if (keyword != null && !"name".equals(searchScope)) {
+                contentMatchedStorageIds = new HashSet<>(fileContentIndexMapper.findMatchedStorageIds(
+                        userId, escapeLike(keyword)));
+            } else {
+                contentMatchedStorageIds = Collections.emptySet();
+            }
+
+            // 0. 关键词检索：文件名 / 正文 / 两者。正文查询先在 SQL 层按当前用户过滤 storage_id。
             if (StrUtil.isNotBlank(query.getKeyword())) {
-                fileWrapper.like(File::getFileName, query.getKeyword().trim());
+                if ("name".equals(searchScope)) {
+                    fileWrapper.apply("file_name LIKE CONCAT('%', {0}, '%') ESCAPE '!'", escapeLike(keyword));
+                } else if ("content".equals(searchScope)) {
+                    fileWrapper.in(File::getStorageId, contentMatchedStorageIds.isEmpty()
+                            ? Collections.singletonList(-1L) : contentMatchedStorageIds);
+                } else if (contentMatchedStorageIds.isEmpty()) {
+                    fileWrapper.apply("file_name LIKE CONCAT('%', {0}, '%') ESCAPE '!'", escapeLike(keyword));
+                } else {
+                    fileWrapper.and(w -> w.apply("file_name LIKE CONCAT('%', {0}, '%') ESCAPE '!'", escapeLike(keyword))
+                            .or().in(File::getStorageId, contentMatchedStorageIds));
+                }
             }
 
             // 1. 如果是“最近使用”，按更新/创建时间倒序
@@ -763,6 +788,7 @@ public class FileServiceImpl extends ServiceImpl<FileMapper, File> implements IF
             Map<Long, File> fileMap = allFiles.stream()
                     .collect(Collectors.toMap(File::getId, f -> f, (a, b) -> a));
             fillFavoriteAndTags(voList, fileMap);
+            fillSearchMetadata(voList, fileMap, keyword, searchScope, contentMatchedStorageIds);
 
             applySort(voList, query.getSortBy(), query.getSortOrder());
 
@@ -827,6 +853,68 @@ public class FileServiceImpl extends ServiceImpl<FileMapper, File> implements IF
         resultPage.setRecords(voList.subList(from, to));
         resultPage.setTotal(voList.size());
         return resultPage;
+    }
+
+    private String normalizeSearchScope(String value) {
+        if ("name".equalsIgnoreCase(value)) {
+            return "name";
+        }
+        if ("content".equalsIgnoreCase(value)) {
+            return "content";
+        }
+        return "all";
+    }
+
+    private String escapeLike(String value) {
+        return value.replace("!", "!!").replace("%", "!%").replace("_", "!_");
+    }
+
+    private void fillSearchMetadata(List<FileListVO> voList, Map<Long, File> fileMap,
+                                    String keyword, String scope, Set<Long> contentMatchedStorageIds) {
+        if (keyword == null || voList.isEmpty()) {
+            return;
+        }
+        List<Long> matchedIds = contentMatchedStorageIds.stream().collect(Collectors.toList());
+        Map<Long, FileContentIndex> indexMap = matchedIds.isEmpty()
+                ? Collections.emptyMap()
+                : fileContentIndexMapper.selectByStorageIds(matchedIds).stream()
+                        .collect(Collectors.toMap(FileContentIndex::getStorageId, row -> row, (a, b) -> a));
+        String lowerKeyword = keyword.toLowerCase(Locale.ROOT);
+        for (FileListVO vo : voList) {
+            File file = fileMap.get(vo.getId());
+            boolean nameMatched = !"content".equals(scope) && vo.getName() != null
+                    && vo.getName().toLowerCase(Locale.ROOT).contains(lowerKeyword);
+            boolean contentMatched = file != null && file.getStorageId() != null
+                    && contentMatchedStorageIds.contains(file.getStorageId());
+            if (nameMatched && contentMatched) {
+                vo.setMatchType("both");
+            } else if (contentMatched) {
+                vo.setMatchType("content");
+            } else if (nameMatched) {
+                vo.setMatchType("name");
+            }
+            if (contentMatched) {
+                FileContentIndex index = indexMap.get(file.getStorageId());
+                if (index != null) {
+                    vo.setIndexStatus(index.getStatus());
+                    vo.setContentSnippet(buildSnippet(index.getContent(), keyword));
+                }
+            }
+        }
+    }
+
+    private String buildSnippet(String content, String keyword) {
+        if (content == null || keyword == null) {
+            return null;
+        }
+        String compact = content.replaceAll("\\s+", " ").trim();
+        int position = compact.toLowerCase(Locale.ROOT).indexOf(keyword.toLowerCase(Locale.ROOT));
+        if (position < 0) {
+            return compact.length() <= 120 ? compact : compact.substring(0, 120) + "...";
+        }
+        int start = Math.max(0, position - 45);
+        int end = Math.min(compact.length(), position + keyword.length() + 65);
+        return (start > 0 ? "..." : "") + compact.substring(start, end) + (end < compact.length() ? "..." : "");
     }
 
     /**
@@ -1306,6 +1394,7 @@ public class FileServiceImpl extends ServiceImpl<FileMapper, File> implements IF
 
         // 内容未变化：直接返回，不产生新版本
         if (newMd5.equals(oldStorage.getFileMd5())) {
+            fileContentIndexPublisher.schedule(oldStorage.getId());
             return newMd5;
         }
 
@@ -1370,6 +1459,7 @@ public class FileServiceImpl extends ServiceImpl<FileMapper, File> implements IF
 
         log.info("在线编辑保存成功(写时复制): fileId={}, user={}, oldMd5={}, newMd5={}, size {}→{}",
                 fileId, userId, oldStorage.getFileMd5(), newMd5, oldSize, newSize);
+        fileContentIndexPublisher.schedule(userFile.getStorageId());
         return newMd5;
     }
 
@@ -1457,6 +1547,7 @@ public class FileServiceImpl extends ServiceImpl<FileMapper, File> implements IF
             throw new BusinessException("物理文件不存在");
         }
         if (targetStorage.getId().equals(currentStorage.getId())) {
+            fileContentIndexPublisher.schedule(currentStorage.getId());
             return currentStorage.getFileMd5();
         }
 
@@ -1489,6 +1580,7 @@ public class FileServiceImpl extends ServiceImpl<FileMapper, File> implements IF
 
         log.info("历史版本回滚成功: fileId={}, user={}, 回滚到 v{} (md5={})",
                 fileId, userId, version.getVersion(), targetStorage.getFileMd5());
+        fileContentIndexPublisher.schedule(targetStorage.getId());
         return targetStorage.getFileMd5();
     }
 
