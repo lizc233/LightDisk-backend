@@ -20,12 +20,15 @@ public class ForumPostCreateDTO {
     /** 课程码，如 CS101，可为空 */
     private String courseCode;
 
-    /** 0-普通 1-求助（由前端「求助」区发帖时传 1） */
+    /** 0-普通 1-求助 2-转发 3-资料补充 */
     private Integer postType;
 
-    /** 转发时引用原帖ID */
+    /** 转发或补充资料关联的原帖ID */
     private Long quotePostId;
 
     /** 附件：直接引用我网盘里的 file.id */
     private List<Long> fileIds;
+
+    /** 文件夹附件：发帖时固化目录树快照。 */
+    private List<Long> folderIds;
 }

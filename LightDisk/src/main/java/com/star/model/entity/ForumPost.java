@@ -15,6 +15,8 @@ import java.time.LocalDateTime;
 @Data
 public class ForumPost {
 
+    public static final int TYPE_SUPPLEMENT = 3;
+
     @TableId(type = IdType.AUTO)
     private Long id;
 
@@ -25,9 +27,9 @@ public class ForumPost {
     private String category;
     /** 课程码，如 CS101，用于画像与检索 */
     private String courseCode;
-    /** 0-普通 1-求助 2-转发 */
+    /** 0-普通 1-求助 2-转发 3-资料补充 */
     private Integer postType;
-    /** 转发引用的原帖ID */
+    /** 转发或补充资料关联的原帖ID */
     private Long quotePostId;
     /** 1-正常 0-已删除 */
     private Integer status;

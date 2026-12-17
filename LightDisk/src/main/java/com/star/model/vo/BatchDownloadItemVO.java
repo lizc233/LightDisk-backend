@@ -13,4 +13,6 @@ public class BatchDownloadItemVO {
     private String realPath;
     /** 原始文件大小（用于日志/统计） */
     private Long size;
+    /** 是否为仅用于保留空目录的 zip 目录条目。 */
+    private Boolean directory;
 }

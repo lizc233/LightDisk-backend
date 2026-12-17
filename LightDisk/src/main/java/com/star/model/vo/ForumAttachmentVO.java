@@ -8,8 +8,13 @@ import lombok.Data;
 @Data
 public class ForumAttachmentVO {
 
+    private Long attachmentId;
+    /** 1-文件，2-文件夹 */
+    private Integer itemType;
     private Long fileId;
     private String fileName;
     private Long fileSize;
     private String fileType;
+    private Integer childFileCount;
+    private Integer childFolderCount;
 }

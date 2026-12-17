@@ -5,6 +5,7 @@ import com.star.model.dto.ForumCommentDTO;
 import com.star.model.dto.ForumPostCreateDTO;
 import com.star.model.dto.ForumQueryDTO;
 import com.star.model.vo.ForumCommentVO;
+import com.star.model.vo.ForumAttachmentDownloadVO;
 import com.star.model.vo.ForumPostVO;
 
 /**
@@ -33,6 +34,9 @@ public interface ForumService {
     /** 点赞开关，返回操作后是否已点赞 */
     boolean toggleLike(Long postId, Long userId);
 
-    /** 收藏开关：收藏时把附件零拷贝转存到我的网盘，返回转存产生的 fileId（无附件返回 null） */
+    /** 收藏开关：收藏时把资料保存到“社区收藏/帖子标题”，返回帖子标题目录 ID。 */
     Long toggleFavorite(Long postId, Long userId);
+
+    /** 按发布快照解析附件下载，避免依赖作者可删除的逻辑 file 记录。 */
+    ForumAttachmentDownloadVO resolveAttachmentDownload(Long attachmentId, Long userId);
 }
